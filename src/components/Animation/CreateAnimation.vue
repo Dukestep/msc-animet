@@ -60,8 +60,14 @@ import { useI18n } from 'vue-i18n'
 import * as HME from 'h264-mp4-encoder'
 
 import datetimeManipulations from '../../mixins/datetimeManipulations'
+import { getWeatherIconSvg } from '../../utils/weatherIcons'
 import { toRgba } from '../../utils/annotationStyles'
 import { drawRichText, richTextFonts } from '../../utils/richTextCanvas'
+
+// Module-level cache, keyed by SVG markup (kept outside reactive state so
+// Image objects are not wrapped in Vue proxies, which would break canvas
+// drawImage).
+const weatherIconImageCache = new Map()
 
 export default {
   inject: ['store'],
@@ -426,6 +432,9 @@ export default {
           textBoxObj.style,
         )
       }
+      for (const weatherIcon of this.weatherIcons) {
+        await this.addWeatherIcon(mapCnv, weatherIcon)
+      }
       if (this.mapTimeSettings.DateIndex !== null) {
         await this.updateInfoCanvas(date)
       }
@@ -555,6 +564,60 @@ export default {
       )
 
       context.restore()
+    },
+    async addWeatherIcon(mapCanvas, weatherIcon) {
+      const el = document.getElementById(`weather-icon-${weatherIcon.id}`)
+      if (!el) return
+      const mapIcon = el.getBoundingClientRect()
+      const animationRect = document.getElementById('animation-rect')
+      const ratioH = (animationRect.offsetHeight - 8) / mapCanvas.height
+      const ratioW = (animationRect.offsetWidth - 8) / mapCanvas.width
+      const offsetLeft = (mapIcon.left - animationRect.offsetLeft) / ratioW - 4
+      const offsetTop =
+        50 +
+        (mapIcon.top -
+          animationRect.offsetTop -
+          (50 / this.currentAspect[this.currentResolution].height) *
+            animationRect.offsetHeight) /
+          ratioH -
+        4
+      const iconWidth = mapIcon.width / ratioW
+      const iconHeight = mapIcon.height / ratioH
+
+      const svg = getWeatherIconSvg(weatherIcon.slug, weatherIcon.style.color, {
+        width: Math.round(iconWidth),
+        height: Math.round(iconHeight),
+      })
+      const img = await this.loadWeatherIconImage(svg)
+      if (!img) return
+
+      const context = mapCanvas.getContext('2d')
+      context.save()
+      context.setTransform(1, 0, 0, 1, 0, 0)
+      context.drawImage(img, offsetLeft, offsetTop, iconWidth, iconHeight)
+      context.restore()
+    },
+    loadWeatherIconImage(svg) {
+      return new Promise((resolve) => {
+        if (weatherIconImageCache.has(svg)) {
+          resolve(weatherIconImageCache.get(svg))
+          return
+        }
+        const img = new Image()
+        const url = URL.createObjectURL(
+          new Blob([svg], { type: 'image/svg+xml' }),
+        )
+        img.onload = () => {
+          URL.revokeObjectURL(url)
+          weatherIconImageCache.set(svg, img)
+          resolve(img)
+        }
+        img.onerror = () => {
+          URL.revokeObjectURL(url)
+          resolve(null)
+        }
+        img.src = url
+      })
     },
     async stitchCanvases(mapCanvas) {
       return new Promise((resolve) => {
@@ -1139,6 +1202,9 @@ export default {
     },
     textBoxes() {
       return this.store.textBoxes
+    },
+    weatherIcons() {
+      return this.store.getWeatherIcons
     },
     timeFormat() {
       return this.store.getTimeFormat

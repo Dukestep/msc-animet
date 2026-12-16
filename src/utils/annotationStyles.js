@@ -1,5 +1,5 @@
-// Default styles and colour helpers shared by the map annotations (shapes
-// and text boxes), their style toolbar and the animation export.
+// Default styles and colour helpers shared by the map annotations (shapes,
+// weather icons and text boxes), their style toolbar and the animation export.
 
 export const DEFAULT_SHAPE_STYLE = {
   stroke: '#E53935',

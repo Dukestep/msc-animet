@@ -31,6 +31,17 @@
           :restore="textBox.restore"
         />
       </div>
+      <div id="weatherIconOverlay">
+        <weather-icon
+          v-for="weatherIcon in weatherIcons"
+          :key="weatherIcon.id"
+          :id="weatherIcon.id"
+          :coord="weatherIcon.coord"
+          :slug="weatherIcon.slug"
+          :color="weatherIcon.style.color"
+          :restore="weatherIcon.restore"
+        />
+      </div>
       <annotation-toolbar id="annotationToolbar" @delete="deleteAnnotation" />
       <time-controls />
     </div>
@@ -90,6 +101,11 @@ import 'ol/ol.css'
 
 import datetimeManipulations from '../../mixins/datetimeManipulations'
 import { useVectorShapes } from './VectorShapes'
+import {
+  WEATHER_ICONS,
+  getWeatherIconDefaultColor,
+  getWeatherIconUrl,
+} from '@/utils/weatherIcons'
 import {
   DEFAULT_SHAPE_STYLE,
   DEFAULT_TEXT_STYLE,
@@ -202,6 +218,9 @@ export default {
     const textBoxOverlay = new Control({
       element: document.getElementById('textBoxOverlay'),
     })
+    const weatherIconOverlay = new Control({
+      element: document.getElementById('weatherIconOverlay'),
+    })
     const annotationToolbar = new Control({
       element: document.getElementById('annotationToolbar'),
     })
@@ -294,6 +313,7 @@ export default {
     this.$mapCanvas.mapObj.addControl(textBoxOverlay)
     this.$mapCanvas.mapObj.addControl(timeControls)
     this.$mapCanvas.mapObj.addControl(timeSnackbar)
+    this.$mapCanvas.mapObj.addControl(weatherIconOverlay)
     this.$mapCanvas.mapObj.addControl(zoomMinus)
     this.$mapCanvas.mapObj.addControl(zoomPlus)
 
@@ -351,12 +371,24 @@ export default {
       })
       this.store.selectAnnotation({ kind: 'text', id })
     },
-    // Removes a shape or text box the same way for both,
+    addWeatherIcon(obj) {
+      this.vectorShapes.stopDrawing()
+      const id = this.weatherIconId++
+      this.store.addWeatherIcon({
+        id,
+        coord: obj.coordinate,
+        slug: obj.data.slug,
+        style: { color: getWeatherIconDefaultColor(obj.data.slug) },
+      })
+      this.store.selectAnnotation({ kind: 'icon', id })
+    },
+    // Removes a shape, weather icon or text box the same way for all three,
     // keeping what's needed to undo it until the next deletion or the undo
     // message closes.
     deleteAnnotation({ kind, id }) {
       this.forgetDeletedAnnotation()
       const list = {
+        icon: this.weatherIcons,
         shape: this.shapes,
         text: this.textBoxes,
       }[kind]
@@ -371,17 +403,19 @@ export default {
       this.undoKind = kind
       this.undoVisible = true
     },
-    // Where a text box sat on the screen and its formatted text, which the
-    // store doesn't keep.
+    // Where a weather icon or text box sat on the screen (and a text box's
+    // formatted text), which the store doesn't keep.
     annotationRestoreInfo(kind, id) {
       if (kind === 'shape') return undefined
-      const el = document.getElementById(`text-box-${id}`)
+      const el = document.getElementById(
+        kind === 'text' ? `text-box-${id}` : `weather-icon-${id}`,
+      )
       const { top, left, width, height } = el.closest(
         '.draggable-container',
       ).style
       return {
         position: { top, left, width, height },
-        html: el.innerHTML,
+        html: kind === 'text' ? el.innerHTML : undefined,
       }
     },
     undoDelete() {
@@ -855,6 +889,9 @@ export default {
     textBoxes() {
       return this.store.textBoxes
     },
+    weatherIcons() {
+      return this.store.getWeatherIcons
+    },
     annotationDrawing() {
       return this.store.getAnnotationDrawing
     },
@@ -897,6 +934,17 @@ export default {
           text: this.t('AddPolygon'),
           classname: 'context-menu-icon mdi mdi-vector-polygon',
           callback: this.addPolygonFunction,
+        },
+        '-',
+        {
+          text: this.t('AddWeatherIcon'),
+          classname: 'context-menu-icon mdi mdi-weather-partly-cloudy',
+          items: WEATHER_ICONS.map((weatherIcon) => ({
+            text: this.t(weatherIcon.labelKey),
+            icon: getWeatherIconUrl(weatherIcon.slug),
+            data: { slug: weatherIcon.slug },
+            callback: this.addWeatherIcon,
+          })),
         },
       ]
     },
@@ -1011,6 +1059,7 @@ export default {
       contextMenuOpen: false,
       annotationClickHandled: false,
       DELETED_MESSAGES: {
+        icon: 'AnnotationDeletedIcon',
         shape: 'AnnotationDeletedShape',
         text: 'AnnotationDeletedText',
       },
@@ -1027,6 +1076,7 @@ export default {
       selectedLegendLayerName: null,
       t: useI18n().t,
       textBoxId: 0,
+      weatherIconId: 0,
       version: version,
     }
   },
@@ -1089,6 +1139,12 @@ export default {
   margin-right: 8px;
   margin-left: -5px;
   font-size: 1.3em;
+}
+/* Weather icons have a wide margin in their artwork; draw them larger. */
+li.ol-ctx-menu-icon {
+  background-position: -4px center;
+  background-size: 28px 28px;
+  line-height: 24px;
 }
 .ol-ctx-menu-container {
   z-index: 10000;

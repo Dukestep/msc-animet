@@ -6,6 +6,7 @@ import { MAP_DETAILS_DEFAULTS } from '../utils/geometTiles.js'
 
 // Where each kind of map annotation keeps its list in the state.
 const ANNOTATION_LISTS = {
+  icon: 'weatherIcons',
   shape: 'shapes',
   text: 'textBoxes',
 }
@@ -198,7 +199,7 @@ export const useStore = defineStore('store', {
     resolution: '1080p',
     resOptions: ['720p', '1080p'],
     rgb: [],
-    // { kind: 'shape' | 'text', id }
+    // { kind: 'icon' | 'shape' | 'text', id }
     selectedAnnotation: null,
     shapes: [],
     showGraticules: false,
@@ -208,6 +209,7 @@ export const useStore = defineStore('store', {
     // { id, bold, italic, underline, fontSize, color }, or null.
     textSelection: null,
     timeFormat: true,
+    weatherIcons: [],
     uniqueTimestepsList: [],
     wmsSources: wmsSources,
   }),
@@ -272,6 +274,7 @@ export const useStore = defineStore('store', {
     getTextBoxFocused: (state) => state.textBoxFocused,
     getTextSelection: (state) => state.textSelection,
     getTimeFormat: (state) => state.timeFormat,
+    getWeatherIcons: (state) => state.weatherIcons,
     getUniqueTimestepsList: (state) => state.uniqueTimestepsList,
     getWmsSources: (state) => state.wmsSources,
   },
@@ -300,6 +303,9 @@ export const useStore = defineStore('store', {
     },
     addShape(shape) {
       this.shapes.push(shape)
+    },
+    addWeatherIcon(weatherIcon) {
+      this.weatherIcons.push(weatherIcon)
     },
     removeAnnotation(kind, id) {
       const list = ANNOTATION_LISTS[kind]

@@ -192,6 +192,20 @@
         />
       </template>
 
+      <template v-else-if="selection.kind === 'icon'">
+        <annotation-color-button
+          :label="t('AnnotationIconColor')"
+          :model-value="style.color"
+          @update:model-value="update({ color: $event.slice(0, 7) })"
+        />
+        <toolbar-button
+          :disabled="style.color === defaultIconColor"
+          icon="mdi-restore"
+          :label="t('AnnotationResetColor')"
+          @click="update({ color: defaultIconColor })"
+        />
+      </template>
+
       <v-divider class="toolbar-divider" />
       <toolbar-button
         color="error"
@@ -217,6 +231,7 @@
 import { computed, getCurrentInstance, h, mergeProps, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VBtn, VTooltip } from 'vuetify/components'
+import { getWeatherIconDefaultColor } from '@/utils/weatherIcons'
 
 const emit = defineEmits(['delete'])
 const store = inject('store')
@@ -310,6 +325,9 @@ const style = computed(() => annotation.value.style)
 const currentDash = computed(() =>
   LINE_DASHES.find((dash) => dash.value === style.value.lineDash),
 )
+const defaultIconColor = computed(() =>
+  getWeatherIconDefaultColor(annotation.value.slug),
+)
 
 const update = (patch) => {
   store.updateAnnotationStyle(selection.value.kind, selection.value.id, patch)
@@ -351,7 +369,7 @@ const stepFontSize = (direction) => {
 </script>
 
 <style>
-/* Outline of the selected text box. */
+/* Outline of the selected weather icon or text box. */
 .annotation-selected {
   outline: 2px dashed rgb(33, 150, 243) !important;
   outline-offset: -2px;
