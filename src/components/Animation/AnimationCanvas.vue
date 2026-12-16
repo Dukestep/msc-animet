@@ -30,6 +30,7 @@ import {
 import { osmLayer, osmVariantName, showOsmVariant } from '@/utils/versatiles.js'
 import { createPlacesLayer } from '@/utils/versatilesLabels.js'
 import { overlayTheme } from '@/utils/overlayTheme.js'
+import { EXPORT_SCALE_PROPERTY } from '@/components/Map/VectorShapes'
 
 export default {
   inject: ['store'],
@@ -280,11 +281,20 @@ export default {
           })
           this.$animationCanvas.mapObj.addLayer(places)
         } else if (layer instanceof VectorLayer) {
+          // The export fits the preview frame into a larger canvas; scale
+          // drawn shapes' line widths with it so they look as on the map.
+          const exportScale =
+            this.currentAspect[this.currentResolution].width /
+            document.getElementById('animation-rect').offsetWidth
           const newSource = new VectorSource({
             features: layer
               .getSource()
               .getFeatures()
-              .map((feature) => feature.clone()),
+              .map((feature) => {
+                const copy = feature.clone()
+                copy.set(EXPORT_SCALE_PROPERTY, exportScale, true)
+                return copy
+              }),
           })
           const vector = new VectorLayer({
             source: newSource,

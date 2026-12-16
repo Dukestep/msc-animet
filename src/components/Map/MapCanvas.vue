@@ -27,11 +27,27 @@
           :key="textBox.id"
           :id="textBox.id"
           :coord="textBox.coord"
+          :textStyle="textBox.style"
+          :restore="textBox.restore"
         />
       </div>
+      <annotation-toolbar id="annotationToolbar" @delete="deleteAnnotation" />
       <time-controls />
     </div>
     <loading-bar :loading="loading > 0" />
+    <v-snackbar
+      v-model="undoVisible"
+      :timeout="6000"
+      location="top"
+      @update:model-value="(visible) => visible || forgetDeletedAnnotation()"
+    >
+      {{ $t(DELETED_MESSAGES[undoKind]) }}
+      <template #actions>
+        <v-btn color="primary" variant="text" @click="undoDelete">
+          {{ $t('AnnotationUndo') }}
+        </v-btn>
+      </template>
+    </v-snackbar>
     <get-feature-info />
     <span
       color="primary"
@@ -74,6 +90,10 @@ import 'ol/ol.css'
 
 import datetimeManipulations from '../../mixins/datetimeManipulations'
 import { useVectorShapes } from './VectorShapes'
+import {
+  DEFAULT_SHAPE_STYLE,
+  DEFAULT_TEXT_STYLE,
+} from '@/utils/annotationStyles'
 
 import ContextMenu from 'ol-contextmenu'
 import 'ol-contextmenu/dist/ol-contextmenu.css'
@@ -91,6 +111,7 @@ export default {
     this.emitter.on('buildLayer', this.buildLayer)
     this.emitter.on('goToExtent', this.goToExtentHandler)
     this.emitter.on('localeChange', this.onLocaleChange)
+    this.emitter.on('projectionChanged', this.onProjectionChanged)
     this.emitter.on('removeLayer', this.removeLayerHandler)
     window.addEventListener('keydown', this.onKeyDown)
 
@@ -181,6 +202,9 @@ export default {
     const textBoxOverlay = new Control({
       element: document.getElementById('textBoxOverlay'),
     })
+    const annotationToolbar = new Control({
+      element: document.getElementById('annotationToolbar'),
+    })
     const timeControls = new Control({
       element: document.getElementById('time-controls'),
     })
@@ -217,13 +241,35 @@ export default {
       },
     })
 
-    const { addArrow, addBox, addCircle, addPolygon, selectedFeature } =
-      useVectorShapes(this.$mapCanvas.mapObj)
-    this.selectedFeature = selectedFeature
-    this.addArrowFunction = addArrow
-    this.addBoxFunction = addBox
-    this.addCircleFunction = addCircle
-    this.addPolygonFunction = addPolygon
+    this.vectorShapes = useVectorShapes(this.$mapCanvas.mapObj, {
+      getStyle: (id) => this.store.getAnnotation('shape', id)?.style,
+      isSelected: (id) =>
+        this.selectedAnnotation?.kind === 'shape' &&
+        this.selectedAnnotation?.id === id,
+      onCreate: ({ id, type }) => {
+        this.store.addShape({ id, type, style: { ...DEFAULT_SHAPE_STYLE } })
+        this.store.selectAnnotation({ kind: 'shape', id })
+      },
+      onSelect: (id) => {
+        if (id) {
+          this.store.selectAnnotation({ kind: 'shape', id })
+          this.annotationClickHandled = true
+        } else if (this.selectedAnnotation) {
+          // A click on the map first just deselects.
+          this.store.selectAnnotation(null)
+          this.annotationClickHandled = true
+        }
+      },
+      onDrawingChange: (type) => this.store.setAnnotationDrawing(type),
+    })
+    const startDrawing = (draw) => () => {
+      this.store.selectAnnotation(null)
+      draw()
+    }
+    this.addArrowFunction = startDrawing(this.vectorShapes.addArrow)
+    this.addBoxFunction = startDrawing(this.vectorShapes.addBox)
+    this.addCircleFunction = startDrawing(this.vectorShapes.addCircle)
+    this.addPolygonFunction = startDrawing(this.vectorShapes.addPolygon)
 
     this.contextMenu = new ContextMenu({
       width: 170,
@@ -238,6 +284,7 @@ export default {
     })
 
     this.$mapCanvas.mapObj.addControl(animationRect)
+    this.$mapCanvas.mapObj.addControl(annotationToolbar)
     this.$mapCanvas.mapObj.addControl(animetVersion)
     this.$mapCanvas.mapObj.addControl(attribution)
     this.$mapCanvas.mapObj.addControl(this.contextMenu)
@@ -265,7 +312,9 @@ export default {
 
     this.$mapCanvas.mapObj.on('singleclick', (evt) => {
       this.selectedLegendLayerName = null
-      if (!this.selectedFeature && !this.contextMenuOpen) {
+      const handled = this.annotationClickHandled
+      this.annotationClickHandled = false
+      if (!handled && !this.annotationDrawing && !this.contextMenuOpen) {
         this.emitter.emit('onMapClicked', { event: evt, overlay: popupGFI })
       }
     })
@@ -287,16 +336,69 @@ export default {
     this.emitter.off('buildLayer', this.buildLayer)
     this.emitter.off('goToExtent', this.goToExtentHandler)
     this.emitter.off('localeChange', this.onLocaleChange)
+    this.emitter.off('projectionChanged', this.onProjectionChanged)
     this.emitter.off('removeLayer', this.removeLayerHandler)
     window.removeEventListener('keydown', this.onKeyDown)
   },
   methods: {
     addTextBox(evt) {
+      this.vectorShapes.stopDrawing()
+      const id = this.textBoxId++
       this.store.addTextBox({
-        id: this.textBoxId,
+        id,
         coord: evt.coordinate,
+        style: { ...DEFAULT_TEXT_STYLE },
       })
-      this.textBoxId++
+      this.store.selectAnnotation({ kind: 'text', id })
+    },
+    // Removes a shape or text box the same way for both,
+    // keeping what's needed to undo it until the next deletion or the undo
+    // message closes.
+    deleteAnnotation({ kind, id }) {
+      this.forgetDeletedAnnotation()
+      const list = {
+        shape: this.shapes,
+        text: this.textBoxes,
+      }[kind]
+      const index = list.findIndex((a) => a.id === id)
+      const annotation = {
+        ...list[index],
+        restore: this.annotationRestoreInfo(kind, id),
+      }
+      if (kind === 'shape') this.vectorShapes.deleteShape(id)
+      this.store.removeAnnotation(kind, id)
+      this.deletedAnnotation = { kind, annotation, index }
+      this.undoKind = kind
+      this.undoVisible = true
+    },
+    // Where a text box sat on the screen and its formatted text, which the
+    // store doesn't keep.
+    annotationRestoreInfo(kind, id) {
+      if (kind === 'shape') return undefined
+      const el = document.getElementById(`text-box-${id}`)
+      const { top, left, width, height } = el.closest(
+        '.draggable-container',
+      ).style
+      return {
+        position: { top, left, width, height },
+        html: el.innerHTML,
+      }
+    },
+    undoDelete() {
+      const deleted = this.deletedAnnotation
+      if (!deleted) return
+      this.deletedAnnotation = null
+      this.undoVisible = false
+      const { kind, annotation, index } = deleted
+      if (kind === 'shape') this.vectorShapes.restoreShape(annotation.id)
+      this.store.restoreAnnotation(kind, annotation, index)
+      this.store.selectAnnotation({ kind, id: annotation.id })
+    },
+    forgetDeletedAnnotation() {
+      if (this.deletedAnnotation?.kind === 'shape') {
+        this.vectorShapes.forgetShape(this.deletedAnnotation.annotation.id)
+      }
+      this.deletedAnnotation = null
     },
     getUniqueLayerName(baseName) {
       const existingNames = new Set()
@@ -363,9 +465,40 @@ export default {
       }
     },
     onKeyDown(event) {
-      if (event.key === 'Delete') {
+      // Keys pressed with a menu open (e.g. Escape to close a colour picker)
+      // belong to it.
+      if (document.querySelector('.v-menu.v-overlay--active')) return
+      const editing = event.target.closest?.(
+        'input, textarea, [contenteditable="true"]',
+      )
+      if (event.key === 'Escape' && this.selectedAnnotation) {
+        // In a text box, the first Escape stops editing and keeps the box
+        // selected, so Delete then removes it like any other annotation.
+        if (editing) event.target.blur()
+        else this.store.selectAnnotation(null)
+        return
+      }
+      if (editing) return
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === 'z' &&
+        this.deletedAnnotation
+      ) {
+        event.preventDefault()
+        this.undoDelete()
+        return
+      }
+      if (!['Delete', 'Backspace'].includes(event.key)) return
+      if (this.selectedAnnotation) {
+        event.preventDefault()
+        this.deleteAnnotation(this.selectedAnnotation)
+      } else if (event.key === 'Delete') {
         this.removeLegend()
       }
+    },
+    onProjectionChanged({ from, to }) {
+      this.vectorShapes.stopDrawing()
+      this.vectorShapes.transformShapes(from, to)
     },
     onLocaleChange() {
       this.$mapCanvas.mapObj.removeControl(this.rotateArrow)
@@ -426,6 +559,7 @@ export default {
     },
     selectImage(layerName) {
       this.selectedLegendLayerName = layerName
+      this.store.selectAnnotation(null)
     },
     getLegendPositionBreakpoint() {
       return this.$vuetify?.display?.name || 'md'
@@ -721,6 +855,15 @@ export default {
     textBoxes() {
       return this.store.textBoxes
     },
+    annotationDrawing() {
+      return this.store.getAnnotationDrawing
+    },
+    selectedAnnotation() {
+      return this.store.getSelectedAnnotation
+    },
+    shapes() {
+      return this.store.getShapes
+    },
     uniqueTimestepsList() {
       return this.store.getUniqueTimestepsList
     },
@@ -768,6 +911,23 @@ export default {
     },
   },
   watch: {
+    selectedAnnotation(selection, previous) {
+      if (selection) this.selectedLegendLayerName = null
+      // A text box left without text has nothing to show; drop it.
+      if (previous?.kind === 'text' && previous.id !== selection?.id) {
+        const el = document.getElementById(`text-box-${previous.id}`)
+        if (el && !el.innerText.trim()) {
+          this.store.removeAnnotation('text', previous.id)
+        }
+      }
+      this.vectorShapes.refresh()
+    },
+    shapes: {
+      deep: true,
+      handler() {
+        this.vectorShapes.refresh()
+      },
+    },
     clipState() {
       this.$mapLayers.arr.forEach((layer) => {
         if (layer instanceof OLImage) applyClipExtent(layer, this.store)
@@ -849,7 +1009,14 @@ export default {
       addPolygonFunction: null,
       contextMenu: null,
       contextMenuOpen: false,
-      selectedFeature: undefined,
+      annotationClickHandled: false,
+      DELETED_MESSAGES: {
+        shape: 'AnnotationDeletedShape',
+        text: 'AnnotationDeletedText',
+      },
+      deletedAnnotation: null,
+      undoKind: 'shape',
+      undoVisible: false,
       golden_ratio_conjugate: (1 + Math.sqrt(5)) / 2 - 1,
       h: Math.random(),
       s: 0.95,
@@ -922,6 +1089,9 @@ export default {
   margin-right: 8px;
   margin-left: -5px;
   font-size: 1.3em;
+}
+.ol-ctx-menu-container {
+  z-index: 10000;
 }
 </style>
 

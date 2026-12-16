@@ -4,9 +4,17 @@ import wmsSources from '../assets/wms_sources_configs.json'
 import IntegerAssigner from '../utils/IntegerAssigner.js'
 import { MAP_DETAILS_DEFAULTS } from '../utils/geometTiles.js'
 
+// Where each kind of map annotation keeps its list in the state.
+const ANNOTATION_LISTS = {
+  shape: 'shapes',
+  text: 'textBoxes',
+}
+
 export const useStore = defineStore('store', {
   state: () => ({
     activeLegendsList: [],
+    // Shape type being drawn, while a Draw interaction is active.
+    annotationDrawing: null,
     activeWmsSources: [
       'Presets',
       'Weather',
@@ -190,9 +198,15 @@ export const useStore = defineStore('store', {
     resolution: '1080p',
     resOptions: ['720p', '1080p'],
     rgb: [],
+    // { kind: 'shape' | 'text', id }
+    selectedAnnotation: null,
+    shapes: [],
     showGraticules: false,
     textBoxes: [],
     textBoxFocused: false,
+    // Formatting where text is selected in the selected text box:
+    // { id, bold, italic, underline, fontSize, color }, or null.
+    textSelection: null,
     timeFormat: true,
     uniqueTimestepsList: [],
     wmsSources: wmsSources,
@@ -206,6 +220,9 @@ export const useStore = defineStore('store', {
         ),
       ),
     getAnimationTitle: (state) => state.animationTitle,
+    getAnnotation: (state) => (kind, id) =>
+      state[ANNOTATION_LISTS[kind]].find((a) => a.id === id),
+    getAnnotationDrawing: (state) => state.annotationDrawing,
     getAvailableCRS: (state) => state.availableCRS,
     getCollapsedControls: (state) => state.collapseControls,
     getColorBorder: (state) => state.colorBorder,
@@ -248,9 +265,12 @@ export const useStore = defineStore('store', {
     getResDict: (state) => state.resDict,
     getResOptions: (state) => state.resOptions,
     getRGB: (state) => state.rgb,
+    getSelectedAnnotation: (state) => state.selectedAnnotation,
+    getShapes: (state) => state.shapes,
     getShowGraticules: (state) => state.showGraticules,
     getTextBoxes: (state) => state.textBoxes,
     getTextBoxFocused: (state) => state.textBoxFocused,
+    getTextSelection: (state) => state.textSelection,
     getTimeFormat: (state) => state.timeFormat,
     getUniqueTimestepsList: (state) => state.uniqueTimestepsList,
     getWmsSources: (state) => state.wmsSources,
@@ -278,10 +298,42 @@ export const useStore = defineStore('store', {
     removeIntersect(layerName) {
       delete this.intersectDict[layerName]
     },
-    removeTextBox(textBoxId) {
-      this.textBoxes = this.textBoxes.filter(
-        (textBox) => textBox.id !== textBoxId,
-      )
+    addShape(shape) {
+      this.shapes.push(shape)
+    },
+    removeAnnotation(kind, id) {
+      const list = ANNOTATION_LISTS[kind]
+      this[list] = this[list].filter((a) => a.id !== id)
+      if (
+        this.selectedAnnotation?.kind === kind &&
+        this.selectedAnnotation?.id === id
+      ) {
+        this.selectedAnnotation = null
+      }
+    },
+    // Puts a removed annotation back where it was in its list, so it is
+    // drawn in the same order in the export.
+    restoreAnnotation(kind, annotation, index) {
+      this[ANNOTATION_LISTS[kind]].splice(index, 0, annotation)
+    },
+    selectAnnotation(selection) {
+      const current = this.selectedAnnotation
+      if (selection?.kind === current?.kind && selection?.id === current?.id) {
+        return
+      }
+      this.selectedAnnotation = selection
+    },
+    setTextSelection(textSelection) {
+      this.textSelection = textSelection
+    },
+    setAnnotationDrawing(shapeType) {
+      this.annotationDrawing = shapeType
+    },
+    updateAnnotationStyle(kind, id, patch) {
+      const annotation = this.getAnnotation(kind, id)
+      if (annotation) {
+        annotation.style = { ...annotation.style, ...patch }
+      }
     },
     removeTimestep(timestep) {
       this.fullTimestepsList.splice(this.fullTimestepsList.indexOf(timestep), 1)

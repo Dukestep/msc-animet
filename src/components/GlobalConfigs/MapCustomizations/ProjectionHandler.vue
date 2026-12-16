@@ -96,6 +96,11 @@ export default {
           source.changed()
         }
       })
+      // Drawn shapes aren't in $mapLayers; MapCanvas converts them.
+      this.emitter.emit('projectionChanged', {
+        from: currentProjection,
+        to: newProjection,
+      })
       localStorage.setItem('user-crs', newProjCode)
     },
   },

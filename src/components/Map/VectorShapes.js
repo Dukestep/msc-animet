@@ -1,398 +1,328 @@
-import { ref } from 'vue'
+import { ref, toRaw } from 'vue'
 import VectorSource from 'ol/source/Vector'
 import VectorLayer from 'ol/layer/Vector'
 import Draw, { createBox } from 'ol/interaction/Draw'
 import Modify from 'ol/interaction/Modify'
-import Snap from 'ol/interaction/Snap'
 import Translate from 'ol/interaction/Translate'
-import Select from 'ol/interaction/Select'
 import { Collection } from 'ol'
-import { never, click, pointerMove } from 'ol/events/condition'
+import { never } from 'ol/events/condition'
 import { Style, Stroke, Fill } from 'ol/style'
 import { Point } from 'ol/geom'
 import RegularShape from 'ol/style/RegularShape'
 import { getCenter, getHeight, getWidth } from 'ol/extent.js'
 
-const VECTOR_SHAPE_PROPERTY = 'isVectorShape'
+import {
+  DEFAULT_SHAPE_STYLE,
+  lineDashArray,
+  toRgba,
+} from '@/utils/annotationStyles'
 
-export function useVectorShapes(mapObj) {
-  const blockSelect = ref(false)
-  const selectedFeature = ref(null)
-  const activeFeatureIndex = ref(null)
-  let interactionIndex = 0
-  const interactions = ref({})
+const SHAPE_ID_PROPERTY = 'shapeId'
+// Set on the copies drawn into the animation export: line widths are scaled
+// by it and the selection halo is left out.
+export const EXPORT_SCALE_PROPERTY = 'exportScale'
 
-  const selectClick = new Select({
-    condition: click,
-    style: null,
-  })
-  const selectHover = new Select({
-    condition: pointerMove,
-    style: null,
-  })
+const HALO_COLOR = 'rgba(33, 150, 243, 0.45)'
+const HIT_TOLERANCE = 6
 
-  function selectFeature(feature) {
-    if (!feature || !feature.get(VECTOR_SHAPE_PROPERTY)) {
-      return
-    }
+// getStyle(id) returns a shape's style from the store; isSelected(id) whether
+// it is the selected annotation. onCreate({ id, type }) is called when a shape
+// is drawn, onSelect(id) when one is clicked or dragged (null for a click
+// that missed every shape), and onDrawingChange with the shape type being
+// drawn (or null).
+export function useVectorShapes(
+  reactiveMapObj,
+  { getStyle, isSelected, onCreate, onSelect, onDrawingChange },
+) {
+  // Through Vue's proxy, the map's interaction and layer collections hand
+  // back proxies, so removeInteraction/removeLayer can't find the originals.
+  const mapObj = toRaw(reactiveMapObj)
+  const shapes = {}
+  // Deleted shapes, kept while their deletion can be undone.
+  const deletedShapes = {}
+  let shapeIndex = 0
+  let activeDraw = null
+  const drawing = ref(false)
 
-    if (!blockSelect.value) {
-      if (
-        !selectedFeature.value ||
-        selectedFeature.value.ol_uid !== feature.ol_uid
-      ) {
-        selectedFeature.value = feature
-        if (selectedFeature.value) {
-          Object.entries(interactions.value).forEach(([index, interaction]) => {
-            if (interaction['feature'] === selectedFeature.value) {
-              interaction['translate'].setActive(true)
-              activeFeatureIndex.value = index
-            } else {
-              interaction['translate'].setActive(false)
-            }
-          })
-        }
-      }
+  function shapeStyle(feature) {
+    return getStyle(feature.get(SHAPE_ID_PROPERTY)) || DEFAULT_SHAPE_STYLE
+  }
+
+  // Line width and selection state for a feature on the map or in the export.
+  function strokeParams(feature) {
+    const style = shapeStyle(feature)
+    const scale = feature.get(EXPORT_SCALE_PROPERTY)
+    const width = style.strokeWidth * (scale || 1)
+    return {
+      style,
+      width,
+      selected: !scale && isSelected(feature.get(SHAPE_ID_PROPERTY)),
+      stroke: new Stroke({
+        color: toRgba(style.stroke),
+        width,
+        lineDash: lineDashArray(style.lineDash, width),
+        lineCap: style.lineDash === 'dotted' ? 'round' : 'butt',
+        lineJoin: 'round',
+      }),
     }
   }
-  selectClick.on('select', (evt) => {
-    const feature = evt.target
-      .getFeatures()
-      .getArray()?.[0]
-      ?.get('features')?.[0]
-    selectFeature(feature)
-  })
-  selectHover.on('select', (evt) => {
-    const feature = evt.target
-      .getFeatures()
-      .getArray()?.[0]
-      ?.get('features')?.[0]
-    selectFeature(feature)
-  })
 
-  mapObj.addInteraction(selectClick)
-  mapObj.addInteraction(selectHover)
-
-  mapObj.on('click', function (evt) {
-    mapObj.forEachFeatureAtPixel(evt.pixel, function (feature, layer) {
-      if (
-        feature &&
-        feature.getGeometry().getType() !== 'Point' &&
-        !feature.getProperties()['layer']
-      ) {
-        selectFeature(feature)
-      }
+  function haloStroke(width) {
+    return new Stroke({
+      color: HALO_COLOR,
+      width: width + 8,
+      lineJoin: 'round',
     })
-  })
-
-  function resetFeatureStyle(id) {
-    if (interactions.value[id] && interactions.value[id]['deleteAnimation']) {
-      clearInterval(interactions.value[id]['deleteAnimation'].interval)
-      interactions.value[id]['feature'].setStyle(
-        interactions.value[id]['deleteAnimation'].originalStyle,
-      )
-      delete interactions.value[id]['deleteAnimation']
-    }
   }
 
-  function startDeleteAnimation(feature, id) {
-    const originalStyle = feature.getStyle()
-    let opacity = 1
-    const animationInterval = setInterval(() => {
-      opacity -= 0.1
-      if (opacity <= 0.2) {
-        clearInterval(animationInterval)
-      }
-      feature.setStyle(
-        new Style({
-          stroke: new Stroke({
-            color: `rgba(255, 0, 0, ${opacity})`,
-            width: 2,
-          }),
+  function areaStyleFunction(feature) {
+    const { style, width, selected, stroke } = strokeParams(feature)
+    const geometry = (f) => f.get('modifyGeometry')?.geometry || f.getGeometry()
+    const styles = []
+    if (selected) {
+      styles.push(new Style({ geometry, stroke: haloStroke(width) }))
+    }
+    styles.push(
+      new Style({
+        geometry,
+        fill: new Fill({ color: toRgba(style.fill) }),
+        stroke,
+      }),
+    )
+    return styles
+  }
+
+  function arrowStyleFunction(feature) {
+    const { style, width, selected, stroke } = strokeParams(feature)
+    const geometry = feature.getGeometry()
+    const start = geometry.getCoordinateAt(0)
+    const end = geometry.getCoordinateAt(1)
+    const rotation = Math.atan2(end[1] - start[1], end[0] - start[0])
+    const headRadius = 4 + width * 2
+
+    const head = (fillColor, radius) =>
+      new Style({
+        geometry: new Point(end),
+        image: new RegularShape({
+          fill: new Fill({ color: fillColor }),
+          points: 3,
+          radius,
+          rotation: -rotation,
+          angle: Math.PI / 2,
         }),
-      )
-    }, 150)
+      })
 
-    interactions.value[id]['deleteAnimation'] = {
-      interval: animationInterval,
-      originalStyle: originalStyle,
+    const styles = []
+    if (selected) {
+      styles.push(new Style({ stroke: haloStroke(width) }))
+      styles.push(head(HALO_COLOR, headRadius + 6))
     }
+    styles.push(new Style({ stroke }))
+    styles.push(head(toRgba(style.stroke), headRadius))
+    return styles
   }
 
-  function deleteFeature(id) {
-    interactions.value[id]['source'].removeFeature(
-      interactions.value[id]['feature'],
-    )
-    mapObj.removeInteraction(interactions.value[id]['modify'])
-    mapObj.removeInteraction(interactions.value[id]['snap'])
-    mapObj.removeInteraction(interactions.value[id]['translate'])
-
-    document.removeEventListener(
-      'keydown',
-      interactions.value[id]['eventListeners'].keydown,
-    )
+  function stopDrawing() {
+    if (!activeDraw) return
+    mapObj.removeInteraction(activeDraw.draw)
+    document.removeEventListener('keydown', activeDraw.onKeyDown)
     mapObj
       .getViewport()
-      .removeEventListener(
-        'touchstart',
-        interactions.value[id]['eventListeners'].touchstart,
-      )
-    mapObj
-      .getViewport()
-      .removeEventListener(
-        'touchend',
-        interactions.value[id]['eventListeners'].touchend,
-      )
-    mapObj
-      .getViewport()
-      .removeEventListener(
-        'touchmove',
-        interactions.value[id]['eventListeners'].touchmove,
-      )
-
-    delete interactions.value[id]
+      .removeEventListener('contextmenu', activeDraw.onContextMenu)
+    if (!activeDraw.finished) {
+      mapObj.removeLayer(activeDraw.layer)
+    }
+    activeDraw = null
+    drawing.value = false
+    onDrawingChange(null)
   }
 
-  function addDeleteFunctionality(id) {
-    const handleKeyDown = (event) => {
-      if (interactions.value[id]['feature'] === selectedFeature.value) {
-        if (event.key === 'Delete') {
-          deleteFeature(id)
-        }
-      }
-    }
-
-    let longPressTimer
-    const longPressDuration = 1500
-    const handleTouchStart = (event) => {
-      if (event.touches.length === 1) {
-        const feature = interactions.value[id]['feature']
-        const pixel = mapObj.getEventPixel(event.touches[0])
-        const featureAtPixel = mapObj.forEachFeatureAtPixel(pixel, (f) => f)
-
-        if (
-          featureAtPixel === feature ||
-          featureAtPixel?.get('features')?.[0] === feature
-        ) {
-          startDeleteAnimation(feature, id)
-
-          longPressTimer = setTimeout(() => {
-            deleteFeature(id)
-          }, longPressDuration)
-        }
-      }
-    }
-
-    const handleTouchEnd = () => {
-      resetFeatureStyle(id)
-      clearTimeout(longPressTimer)
-    }
-
-    const handleTouchMove = () => {
-      resetFeatureStyle(id)
-      clearTimeout(longPressTimer)
-    }
-
-    document.addEventListener('keydown', handleKeyDown)
-    mapObj.getViewport().addEventListener('touchstart', handleTouchStart)
-    mapObj.getViewport().addEventListener('touchend', handleTouchEnd)
-    mapObj.getViewport().addEventListener('touchmove', handleTouchMove)
-
-    interactions.value[id]['eventListeners'] = {
-      keydown: handleKeyDown,
-      touchstart: handleTouchStart,
-      touchend: handleTouchEnd,
-      touchmove: handleTouchMove,
-    }
-  }
-  function addGeometry(
-    layerStyle,
-    name,
-    drawParams,
-    modifyParams,
-    translateParams,
-    orderedInteractions,
-    modifyStart,
-    modifyEnd,
-  ) {
-    blockSelect.value = true
+  function addGeometry(type, styleFunction, drawParams, modifyParams, options) {
+    stopDrawing()
     const source = new VectorSource()
-    const vector = new VectorLayer({
+    const layer = new VectorLayer({
       zIndex: 9999,
-      source: source,
-      style: layerStyle,
+      source,
+      style: styleFunction,
     })
-    mapObj.addLayer(vector)
+    mapObj.addLayer(layer)
 
-    const id = interactionIndex++
-    const interaction = {
-      name: name,
-      source: source,
-      feature: null,
-      draw: null,
-      snap: null,
-      modify: null,
-      translate: null,
+    const draw = new Draw({ source, stopClick: true, ...drawParams })
+    activeDraw = {
+      draw,
+      layer,
+      finished: false,
+      onKeyDown: (event) => {
+        if (event.key === 'Escape') stopDrawing()
+      },
+      onContextMenu: (event) => {
+        event.preventDefault()
+        stopDrawing()
+      },
     }
-    interactions.value[id] = interaction
+    document.addEventListener('keydown', activeDraw.onKeyDown)
+    mapObj
+      .getViewport()
+      .addEventListener('contextmenu', activeDraw.onContextMenu)
 
-    interaction.draw = new Draw(drawParams(source))
+    draw.on('drawend', (evt) => {
+      activeDraw.finished = true
+      stopDrawing()
 
-    const cancelDrawing = (deleteInteraction) => {
-      blockSelect.value = false
-      mapObj.removeInteraction(interactions.value[id].draw)
-      removeEventListeners()
-      if (deleteInteraction) delete interactions.value[id]
-    }
+      const id = `shape-${shapeIndex++}`
+      const feature = evt.feature
+      feature.set(SHAPE_ID_PROPERTY, id)
 
-    const handleKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        cancelDrawing(true)
-      }
-    }
-
-    const handleRightClick = (event) => {
-      event.preventDefault()
-      cancelDrawing(true)
-    }
-
-    const removeEventListeners = () => {
-      document.removeEventListener('keydown', handleKeyDown)
-      mapObj.getViewport().removeEventListener('contextmenu', handleRightClick)
-    }
-
-    document.addEventListener('keydown', handleKeyDown)
-    mapObj.getViewport().addEventListener('contextmenu', handleRightClick)
-
-    interaction.draw.on('drawend', (evt) => {
-      cancelDrawing()
-
-      interaction.feature = evt.feature
-      interaction.feature.set(VECTOR_SHAPE_PROPERTY, true)
-
-      interaction.modify = new Modify(modifyParams(source, interaction.feature))
-
-      interaction.snap = new Snap({
-        source: source,
-        pixelTolerance: 0,
-      })
-
-      interaction.translate = new Translate(
-        translateParams(interaction.feature),
-      )
-
-      interaction.translate.on('translatestart', () => {
-        blockSelect.value = true
-      })
-      interaction.translate.on('translateend', () => {
-        blockSelect.value = false
-      })
-      if (modifyStart) {
-        interaction.modify.on('modifystart', modifyStart)
-      }
-      if (modifyEnd) {
-        interaction.modify.on('modifyend', modifyEnd)
-      }
-      interaction.modify.on('modifystart', () => {
-        blockSelect.value = true
-      })
-      interaction.modify.on('modifyend', () => {
-        blockSelect.value = false
-      })
-
-      addDeleteFunctionality(id)
-
-      for (const interactionName of orderedInteractions) {
-        mapObj.addInteraction(interaction[interactionName])
-      }
-    })
-
-    mapObj.addInteraction(interaction.draw)
-  }
-  function addArrow() {
-    function arrowStyleFunction(feature) {
-      const geometry = feature.getGeometry()
-      const styles = [
-        new Style({
-          stroke: new Stroke({
-            color: '#FF0000',
-            width: 2,
-          }),
-        }),
-      ]
-
-      const start = geometry.getCoordinateAt(0)
-      const end = geometry.getCoordinateAt(1)
-      const dx = end[0] - start[0]
-      const dy = end[1] - start[1]
-      const rotation = Math.atan2(dy, dx)
-
-      styles.push(
-        new Style({
-          geometry: new Point(end),
-          image: new RegularShape({
-            fill: new Fill({ color: '#FF0000' }),
-            points: 3,
-            radius: 8,
-            rotation: -rotation,
-            angle: Math.PI / 2,
-          }),
-        }),
-      )
-
-      return styles
-    }
-    function drawParams(source) {
-      return {
-        source: source,
-        type: 'LineString',
-        maxPoints: 2,
-        stopClick: true,
-      }
-    }
-    function modifyParams(source, feature) {
-      return {
-        source: source,
+      const modify = new Modify({
+        source,
         features: new Collection([feature]),
-        insertVertexCondition: never,
         pixelTolerance: 10,
-      }
-    }
-    function translateParams(feature) {
-      function isPixelEqual([x1, y1], [x2, y2], tolerance) {
-        const dx = x2 - x1
-        const dy = y2 - y1
-        const distance = Math.sqrt(dx * dx + dy * dy)
-        return distance <= tolerance
-      }
-      return {
+        ...modifyParams(source),
+      })
+      const translate = new Translate({
         features: new Collection([feature]),
-        hitTolerance: 10,
-        condition: (event) => {
-          const coordinate = mapObj.getPixelFromCoordinate(event.coordinate)
-          const geometry = feature.getGeometry()
-          const coordinates = geometry.getCoordinates()
-          const startPixel = mapObj.getPixelFromCoordinate(coordinates[0])
-          const endPixel = mapObj.getPixelFromCoordinate(
-            coordinates[coordinates.length - 1],
-          )
-          return !(
-            isPixelEqual(coordinate, startPixel, 10) ||
-            isPixelEqual(coordinate, endPixel, 10)
+        hitTolerance: HIT_TOLERANCE,
+        condition: options.translateCondition?.(feature),
+      })
+      translate.setActive(false)
+
+      modify.on('modifystart', (event) => {
+        onSelect(id)
+        options.modifyStart?.(event)
+      })
+      if (options.modifyEnd) modify.on('modifyend', options.modifyEnd)
+      translate.on('translatestart', () => onSelect(id))
+
+      shapes[id] = {
+        feature,
+        layer,
+        modify,
+        translate,
+        interactionOrder: options.interactionOrder,
+      }
+      for (const name of options.interactionOrder) {
+        mapObj.addInteraction(shapes[id][name])
+      }
+      onCreate({ id, type })
+    })
+
+    mapObj.addInteraction(draw)
+    drawing.value = true
+    onDrawingChange(type)
+  }
+
+  function shapeIdAtPixel(pixel) {
+    return mapObj.forEachFeatureAtPixel(
+      pixel,
+      (feature) => feature.get(SHAPE_ID_PROPERTY),
+      {
+        hitTolerance: HIT_TOLERANCE,
+        layerFilter: (layer) =>
+          Object.values(shapes).some((shape) => shape.layer === layer),
+      },
+    )
+  }
+
+  // Only one shape can be dragged at a time, so overlapping shapes don't move
+  // together.
+  function enableDragOnly(id) {
+    for (const [shapeId, shape] of Object.entries(shapes)) {
+      shape.translate.setActive(shapeId === id)
+    }
+  }
+
+  // With a mouse, the shape under the pointer can be dragged.
+  mapObj.on('pointermove', (evt) => {
+    if (evt.dragging || drawing.value) return
+    const id = shapeIdAtPixel(evt.pixel)
+    enableDragOnly(id)
+    mapObj.getViewport().style.cursor = id ? 'move' : ''
+  })
+
+  // Touch has no hover, so a press decides instead: only the selected shape
+  // under the finger can be dragged (tap to select, then drag), and a drag
+  // starting anywhere else pans the map. Captured on the map's element so it
+  // runs before OpenLayers handles the same press.
+  mapObj.getTargetElement().addEventListener(
+    'pointerdown',
+    (evt) => {
+      if (drawing.value || evt.pointerType === 'mouse') return
+      const id = shapeIdAtPixel(mapObj.getEventPixel(evt))
+      enableDragOnly(id && isSelected(id) ? id : null)
+    },
+    true,
+  )
+
+  mapObj.on('click', (evt) => {
+    if (drawing.value) return
+    onSelect(shapeIdAtPixel(evt.pixel) ?? null)
+  })
+
+  // Takes a shape off the map, keeping it until restoreShape or forgetShape.
+  function deleteShape(id) {
+    const shape = shapes[id]
+    if (!shape) return
+    mapObj.removeInteraction(shape.modify)
+    mapObj.removeInteraction(shape.translate)
+    mapObj.removeLayer(shape.layer)
+    mapObj.getViewport().style.cursor = ''
+    deletedShapes[id] = shape
+    delete shapes[id]
+  }
+
+  function restoreShape(id) {
+    const shape = deletedShapes[id]
+    if (!shape) return
+    mapObj.addLayer(shape.layer)
+    for (const name of shape.interactionOrder) {
+      mapObj.addInteraction(shape[name])
+    }
+    shape.translate.setActive(false)
+    shapes[id] = shape
+    delete deletedShapes[id]
+  }
+
+  function forgetShape(id) {
+    delete deletedShapes[id]
+  }
+
+  // Moves the shapes, deleted ones included, into a new map projection. A
+  // circle's radius is converted along one direction only, so it can change
+  // size slightly.
+  function transformShapes(from, to) {
+    ;[...Object.values(shapes), ...Object.values(deletedShapes)].forEach(
+      (shape) => shape.feature.getGeometry().transform(from, to),
+    )
+  }
+
+  // Redraws the shapes after a style or selection change.
+  function refresh() {
+    Object.values(shapes).forEach((shape) => shape.feature.changed())
+  }
+
+  function addArrow() {
+    function isPixelNear([x1, y1], [x2, y2], tolerance) {
+      return Math.hypot(x2 - x1, y2 - y1) <= tolerance
+    }
+    addGeometry(
+      'arrow',
+      arrowStyleFunction,
+      { type: 'LineString', maxPoints: 2 },
+      () => ({ insertVertexCondition: never }),
+      {
+        interactionOrder: ['modify', 'translate'],
+        // Leave the ends to the Modify interaction.
+        translateCondition: (feature) => (event) => {
+          const pixel = mapObj.getPixelFromCoordinate(event.coordinate)
+          const coordinates = feature.getGeometry().getCoordinates()
+          return !coordinates.some((c) =>
+            isPixelNear(pixel, mapObj.getPixelFromCoordinate(c), 10),
           )
         },
-      }
-    }
-    const orderedInteractions = ['modify', 'snap', 'translate']
-    addGeometry(
-      arrowStyleFunction,
-      'Arrow',
-      drawParams,
-      modifyParams,
-      translateParams,
-      orderedInteractions,
+      },
     )
   }
+
   function calculateCenter(geometry) {
     let center, coordinates, minRadius
     const type = geometry.getType()
@@ -435,38 +365,16 @@ export function useVectorShapes(mapObj) {
       sqDistances: sqDistances,
     }
   }
+
   function addBox() {
-    const style = new Style({
-      geometry: function (feature) {
-        const modifyGeometry = feature.get('modifyGeometry')
-        return modifyGeometry ? modifyGeometry.geometry : feature.getGeometry()
-      },
-      fill: new Fill({
-        color: 'rgba(255, 255, 255, 0)',
-      }),
-      stroke: new Stroke({
-        color: '#FF0000',
-        width: 2,
-      }),
-    })
-    function drawParams(source) {
-      return {
-        source: source,
-        type: 'Circle',
-        stopClick: true,
-        geometryFunction: createBox(),
-      }
-    }
-    function modifyParams(source, feature) {
+    function modifyParams(source) {
       const defaultStyle = new Modify({ source: source })
         .getOverlay()
         .getStyleFunction()
       return {
-        source: source,
-        features: new Collection([feature]),
         deleteCondition: never,
         insertVertexCondition: never,
-        pixelTolerance: 10,
+        // Dragging a corner scales and rotates the box about its centre.
         style: function (feature) {
           feature.get('features').forEach(function (modifyFeature) {
             const modifyGeometry = modifyFeature.get('modifyGeometry')
@@ -513,142 +421,58 @@ export function useVectorShapes(mapObj) {
         },
       }
     }
-    function translateParams(feature) {
-      return {
-        features: new Collection([feature]),
-        hitTolerance: 10,
-      }
-    }
-    const orderedInteractions = ['translate', 'modify', 'snap']
-    const modifyStart = function (event) {
-      event.features.forEach(function (feature) {
-        feature.set(
-          'modifyGeometry',
-          { geometry: feature.getGeometry().clone() },
-          true,
-        )
-      })
-    }
-
-    const modifyEnd = function (event) {
-      event.features.forEach(function (feature) {
-        const modifyGeometry = feature.get('modifyGeometry')
-        if (modifyGeometry) {
-          feature.setGeometry(modifyGeometry.geometry)
-          feature.unset('modifyGeometry', true)
-        }
-      })
-    }
     addGeometry(
-      [style],
-      'Rectangle',
-      drawParams,
+      'rectangle',
+      areaStyleFunction,
+      { type: 'Circle', geometryFunction: createBox() },
       modifyParams,
-      translateParams,
-      orderedInteractions,
-      modifyStart,
-      modifyEnd,
+      {
+        interactionOrder: ['translate', 'modify'],
+        modifyStart: (event) => {
+          event.features.forEach((feature) => {
+            feature.set(
+              'modifyGeometry',
+              { geometry: feature.getGeometry().clone() },
+              true,
+            )
+          })
+        },
+        modifyEnd: (event) => {
+          event.features.forEach((feature) => {
+            const modifyGeometry = feature.get('modifyGeometry')
+            if (modifyGeometry) {
+              feature.setGeometry(modifyGeometry.geometry)
+              feature.unset('modifyGeometry', true)
+            }
+          })
+        },
+      },
     )
   }
 
   function addCircle() {
-    const style = {
-      'fill-color': 'rgba(255, 255, 255, 0)',
-      'stroke-color': '#FF0000',
-      'stroke-width': 2,
-    }
-    function drawParams(source) {
-      return {
-        source: source,
-        type: 'Circle',
-        stopClick: true,
-      }
-    }
-    function modifyParams(source, feature) {
-      return {
-        source: source,
-        features: new Collection([feature]),
-        pixelTolerance: 10,
-      }
-    }
-    function translateParams(feature) {
-      return {
-        features: new Collection([feature]),
-        hitTolerance: 10,
-      }
-    }
-    const orderedInteractions = ['translate', 'modify', 'snap']
-    addGeometry(
-      style,
-      'Circle',
-      drawParams,
-      modifyParams,
-      translateParams,
-      orderedInteractions,
-    )
+    addGeometry('circle', areaStyleFunction, { type: 'Circle' }, () => ({}), {
+      interactionOrder: ['translate', 'modify'],
+    })
   }
+
   function addPolygon() {
-    const style = {
-      'fill-color': 'rgba(255, 255, 255, 0)',
-      'stroke-color': '#FF0000',
-      'stroke-width': 2,
-    }
-    function drawParams(source) {
-      return {
-        source: source,
-        type: 'Polygon',
-        stopClick: true,
-      }
-    }
-    function modifyParams(source, feature) {
-      return {
-        source: source,
-        features: new Collection([feature]),
-        pixelTolerance: 10,
-      }
-    }
-    function translateParams(feature) {
-      return {
-        features: new Collection([feature]),
-        hitTolerance: 10,
-      }
-    }
-    const orderedInteractions = ['translate', 'modify', 'snap']
-    addGeometry(
-      style,
-      'Polygon',
-      drawParams,
-      modifyParams,
-      translateParams,
-      orderedInteractions,
-    )
+    addGeometry('polygon', areaStyleFunction, { type: 'Polygon' }, () => ({}), {
+      interactionOrder: ['translate', 'modify'],
+    })
   }
-
-  mapObj.getViewport().addEventListener('pointerdown', (evt) => {
-    if (!blockSelect.value) {
-      const pixel = mapObj.getEventPixel(evt)
-
-      const feature = mapObj.forEachFeatureAtPixel(pixel, (feature) => feature)
-
-      if (
-        (!feature || !feature.get(VECTOR_SHAPE_PROPERTY)) &&
-        activeFeatureIndex.value
-      ) {
-        selectedFeature.value = undefined
-        const interaction = interactions.value[activeFeatureIndex.value]
-        if (interaction && interaction['translate']) {
-          interaction['translate'].setActive(false)
-        }
-        activeFeatureIndex.value = null
-      }
-    }
-  })
 
   return {
     addArrow,
     addBox,
     addCircle,
     addPolygon,
-    selectedFeature,
+    deleteShape,
+    drawing,
+    forgetShape,
+    refresh,
+    restoreShape,
+    stopDrawing,
+    transformShapes,
   }
 }

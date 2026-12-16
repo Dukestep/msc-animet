@@ -234,6 +234,9 @@ onMounted(() => {
     if (props.initialPosition.width) {
       draggableContainer.value.style.width = props.initialPosition.width
     }
+    if (props.initialPosition.height) {
+      draggableContainer.value.style.height = props.initialPosition.height
+    }
   }
 
   resizeObserver = new ResizeObserver(() => {

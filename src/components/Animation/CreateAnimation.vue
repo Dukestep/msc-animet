@@ -60,6 +60,8 @@ import { useI18n } from 'vue-i18n'
 import * as HME from 'h264-mp4-encoder'
 
 import datetimeManipulations from '../../mixins/datetimeManipulations'
+import { toRgba } from '../../utils/annotationStyles'
+import { drawRichText, richTextFonts } from '../../utils/richTextCanvas'
 
 export default {
   inject: ['store'],
@@ -417,12 +419,13 @@ export default {
           )
         }
       })
-      this.textBoxes.forEach((textBoxObj) => {
-        this.addTextBox(
+      for (const textBoxObj of this.textBoxes) {
+        await this.addTextBox(
           mapCnv,
           document.getElementById(`text-box-${textBoxObj.id}`),
+          textBoxObj.style,
         )
-      })
+      }
       if (this.mapTimeSettings.DateIndex !== null) {
         await this.updateInfoCanvas(date)
       }
@@ -504,7 +507,7 @@ export default {
         context.restore()
       }
     },
-    addTextBox(mapCanvas, textBox) {
+    async addTextBox(mapCanvas, textBox, style) {
       const mapTextBox = textBox.getBoundingClientRect()
       let animationRect = document.getElementById('animation-rect')
       const ratioH = (animationRect.offsetHeight - 8) / mapCanvas.height
@@ -524,30 +527,32 @@ export default {
 
       const context = mapCanvas.getContext('2d')
 
+      // Canvas text falls back to another font if this one isn't loaded yet.
+      await Promise.all(
+        richTextFonts(textBox).map((font) => document.fonts.load(font)),
+      )
+
       context.save()
       context.setTransform(1, 0, 0, 1, 0, 0)
 
-      canvasTxt.fontSize = 16 / Math.max(ratioH, ratioW)
-      context.font = canvasTxt.fontSize + 'px sans-serif'
-      context.fillStyle = 'rgba(255,255,255,0.65)'
+      context.fillStyle = toRgba(style.background)
       context.fillRect(offsetLeft, offsetTop, textBoxWidth, textBoxHeight)
 
-      context.strokeStyle = 'black'
-      context.fillStyle = 'black'
-      canvasTxt.vAlign = 'top'
-      canvasTxt.lineHeight = canvasTxt.fontSize * 1.5
+      // On the map, text past a resized box's bottom scrolls out of view;
+      // leave it out here too rather than drawing it below the box.
+      context.beginPath()
+      context.rect(offsetLeft, offsetTop, textBoxWidth, textBoxHeight)
+      context.clip()
 
-      canvasTxt.drawText(
+      drawRichText(
         context,
-        textBox.innerText.replace('\n', ' '),
-        offsetLeft + 5,
-        offsetTop + 2,
-        textBoxWidth - 8,
-        textBoxHeight - 10,
+        textBox,
+        (x, y) => [
+          offsetLeft + (x - mapTextBox.left) / ratioW,
+          offsetTop + (y - mapTextBox.top) / ratioH,
+        ],
+        1 / Math.max(ratioH, ratioW),
       )
-
-      canvasTxt.vAlign = 'middle'
-      canvasTxt.lineHeight = null
 
       context.restore()
     },
